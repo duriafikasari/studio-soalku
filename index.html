@@ -239,6 +239,7 @@ Kerjakan terlebih dahulu soal-soal yang dianggap paling mudah.</textarea>
       <div style="display:flex;gap:8px">
         <button class="btn big" id="btnBuat">✨ Buat Soal</button>
         <button class="btn ghost" id="btnStop" style="display:none">Hentikan</button>
+        <button class="btn alt" id="btnAi" style="display:none">🔑 Hubungkan AI</button>
       </div>
       <div class="bar" id="bar"><i id="barFill"></i></div>
       <div class="status" id="status"></div>
@@ -660,7 +661,9 @@ function errText(e){
   if(c==='images_unavailable') return 'Tampilan ini belum bisa mengirim foto. Salin teksnya ke kolom materi, atau buka lewat claude.ai.';
   if(c==='prompt_too_large') return 'Bahan terlalu panjang. Pangkas teks materi ke bagian yang dipakai saja.';
   if(c==='session_expired') return 'Sesi berakhir. Masuk ulang ke Claude lalu muat ulang halaman.';
-  if(c==='refused') return 'Claude tidak dapat memproses bahan ini. Coba ubah bahannya.';
+  if(c==='refused') return 'AI tidak dapat memproses bahan ini. Coba ubah bahannya.';
+  if(c==='invalid_key') return 'Kunci API ditolak. Periksa kunci di tombol "Hubungkan AI", pastikan lengkap dan belum dicabut.';
+  if(c==='network') return 'Tidak bisa terhubung ke layanan AI. Periksa internet, lalu coba lagi.';
   return 'Terjadi gangguan. Coba lagi sebentar.';
 }
 
@@ -833,7 +836,7 @@ function normalize(tipe, q, plannedLevel){
 
 async function generate(){
   if(state.busy) return;
-  if(!sample){ setStatus('Pembuat soal otomatis tidak tersedia di tampilan ini. Buka halaman ini lewat claude.ai.','err'); return; }
+  if(!sample){ setStatus('Klik "Hubungkan AI" dulu dan masukkan kunci API, atau buka halaman ini lewat claude.ai.','err'); return; }
   const S = readSettings();
   const total = ORDER.reduce((a,k)=>a+S.n[k],0);
   if(!S.mapel){ setStatus('Isi dulu mata pelajarannya.','err'); $('inpMapel').focus(); return; }
@@ -1602,6 +1605,112 @@ function bind(){
   wireDrop('dropContoh','fileContoh', f=>addImages('contoh', f));
 }
 
+/* ============ Sambungan AI di luar claude.ai (kunci API milik sendiri) ============ */
+const AI_KEY = 'studio-soal-ai-v1';
+const AI_MODELS = {gemini:'gemini-2.5-flash', claude:'claude-sonnet-5-5'};
+let inClaude = false;
+function loadAi(){ try{ const v = JSON.parse(localStorage.getItem(AI_KEY) || 'null'); return v && v.key ? v : null; }catch(e){ return null; } }
+function saveAi(c){ try{ if(c) localStorage.setItem(AI_KEY, JSON.stringify(c)); else localStorage.removeItem(AI_KEY); return true; }catch(e){ return false; } }
+function blobToB64(blob){
+  return new Promise((res,rej)=>{ const r = new FileReader(); r.onload = ()=>res(String(r.result).split(',')[1] || ''); r.onerror = ()=>rej(r.error); r.readAsDataURL(blob); });
+}
+function httpErr(status, body){
+  const m = JSON.stringify(body || '').toLowerCase();
+  if(status===401 || status===403 || (status===400 && m.indexOf('api key')>=0)) return {code:'invalid_key'};
+  if(status===429) return {code:'rate_limited'};
+  if(status===413) return {code:'prompt_too_large'};
+  return {code:'unknown', message:'HTTP ' + status};
+}
+function makeSample(cfg){
+  const model = cfg.model || AI_MODELS[cfg.provider] || AI_MODELS.gemini;
+  async function call(prompt, opts){
+    const blobs = (opts && opts.images) || [];
+    const imgs = await Promise.all(blobs.map(async b=>({type:b.type || 'image/jpeg', data:await blobToB64(b)})));
+    let url, headers, body;
+    if(cfg.provider==='claude'){
+      url = 'https://api.anthropic.com/v1/messages';
+      headers = {'content-type':'application/json','x-api-key':cfg.key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'};
+      body = {model, max_tokens:16000, messages:[{role:'user', content:[
+        ...imgs.map(i=>({type:'image', source:{type:'base64', media_type:i.type, data:i.data}})),
+        {type:'text', text:prompt}]}]};
+    }else{
+      url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+      headers = {'content-type':'application/json','x-goog-api-key':cfg.key};
+      body = {contents:[{role:'user', parts:[
+        ...imgs.map(i=>({inlineData:{mimeType:i.type, data:i.data}})),
+        {text:prompt}]}], generationConfig:{responseMimeType:'application/json', temperature:0.7, maxOutputTokens:32000}};
+    }
+    let r;
+    try{
+      r = await fetch(url, {method:'POST', headers, body:JSON.stringify(body), signal:opts && opts.signal});
+    }catch(e){
+      if(e && e.name==='AbortError') throw {code:'cancelled'};
+      throw {code:'network'};
+    }
+    let j = null;
+    try{ j = await r.json(); }catch(e){}
+    if(!r.ok) throw httpErr(r.status, j);
+    if(cfg.provider==='claude'){
+      if(j && j.stop_reason==='refusal') throw {code:'refused'};
+      return ((j && j.content) || []).map(c=>c.text || '').join('');
+    }
+    if(j && j.promptFeedback && j.promptFeedback.blockReason) throw {code:'refused'};
+    const parts = (((j && j.candidates && j.candidates[0]) || {}).content || {}).parts || [];
+    return parts.map(x=>x.text || '').join('');
+  }
+  return {
+    limits: async()=>({images:{maxCount:12}}),
+    json: async(prompt, opts)=>{
+      const text = await call(prompt, opts);
+      try{ return parseLoose(text); }catch(e){ throw {code:'invalid_json', message:'parse'}; }
+    }
+  };
+}
+function openAiModal(){
+  const cfg = loadAi() || {provider:'gemini', key:''};
+  openModal('ai', 'Hubungkan AI');
+  const prov = h('select',{id:'aiProv'},
+    h('option',{value:'gemini'}, 'Google Gemini (ada paket gratis)'),
+    h('option',{value:'claude'}, 'Claude (Anthropic, berbayar)'));
+  prov.value = cfg.provider;
+  const key = h('input',{type:'password', id:'aiKey', value:cfg.key || '', placeholder:'Tempel kunci API di sini', autocomplete:'off', style:'width:100%'});
+  const link = h('a',{href:'#', target:'_blank', rel:'noopener'}, '');
+  function upd(){
+    if(prov.value==='gemini'){ link.href = 'https://aistudio.google.com/apikey'; link.textContent = 'Buat kunci gratis di Google AI Studio'; }
+    else{ link.href = 'https://console.anthropic.com/settings/keys'; link.textContent = 'Buat kunci di Anthropic Console'; }
+  }
+  prov.addEventListener('change', upd); upd();
+  const msg = h('div',{class:'status'});
+  const simpan = h('button',{type:'button', class:'btn', onclick:()=>{
+    const k = key.value.trim();
+    if(k.length < 20){ msg.className = 'status err'; msg.textContent = 'Kunci terlalu pendek. Tempel kunci lengkap.'; return; }
+    const c = {provider:prov.value, key:k};
+    const ok = saveAi(c);
+    sample = makeSample(c);
+    $('btnBuat').disabled = state.busy;
+    setStatus('AI terhubung. Isi bahan soal lalu klik Buat Soal.' + (ok ? '' : ' (Kunci tidak bisa disimpan di browser ini, jadi harus diisi lagi saat halaman dibuka ulang.)'), 'ok');
+    refreshButtons(); renderAll(); closeModal(); updateAiBtn();
+  }}, 'Simpan');
+  const hapus = h('button',{type:'button', class:'btn ghost', onclick:()=>{
+    saveAi(null); if(!inClaude) sample = null;
+    $('btnBuat').disabled = !sample; key.value = '';
+    setStatus('Kunci dihapus dari browser ini.'); refreshButtons(); renderAll(); closeModal(); updateAiBtn();
+  }}, 'Hapus kunci');
+  $('mBody').replaceChildren(
+    h('p',{style:'margin:0 0 10px;font-size:13.5px;line-height:1.5'}, 'Di luar claude.ai, pembuatan soal otomatis memakai kunci API milikmu sendiri. Kunci hanya tersimpan di browser ini dan dikirim langsung ke penyedia AI, tidak lewat server lain. Jangan bagikan kunci kepada orang lain.'),
+    h('label',{class:'f', for:'aiProv'}, 'Penyedia AI'), prov,
+    h('label',{class:'f', for:'aiKey', style:'margin-top:10px'}, 'Kunci API'), key,
+    h('p',{style:'margin:6px 0 12px;font-size:13px'}, link),
+    h('div',{style:'display:flex;gap:8px;flex-wrap:wrap'}, simpan, hapus),
+    msg);
+}
+function updateAiBtn(){
+  const b = $('btnAi'); if(!b) return;
+  if(inClaude){ b.style.display = 'none'; return; }
+  b.style.display = '';
+  b.textContent = sample ? '🔑 Pengaturan AI' : '🔑 Hubungkan AI';
+}
+
 (async function init(){
   restore();
   bind();
@@ -1610,10 +1719,17 @@ function bind(){
   renderAll();
   $('btnBuat').disabled = true;
   try{ sample = await claude.use('sample'); }catch(e){ sample = null; }
+  inClaude = !!sample;
   if(!sample){
-    setStatus('Pembuat soal otomatis butuh halaman ini dibuka lewat claude.ai (akun Claude). Tampilan ini hanya bisa menyunting dan mengunduh.','err');
+    const cfg = loadAi();
+    if(cfg) sample = makeSample(cfg);
+  }
+  if(!sample){
+    setStatus('Untuk membuat soal otomatis, klik "Hubungkan AI" dan masukkan kunci API (ada yang gratis dari Google AI Studio). Tanpa itu, halaman ini tetap bisa menyunting dan mengunduh soal.','err');
   }
   $('btnBuat').disabled = !sample;
+  $('btnAi').addEventListener('click', openAiModal);
+  updateAiBtn();
   refreshButtons();
   initStore();
 })();
